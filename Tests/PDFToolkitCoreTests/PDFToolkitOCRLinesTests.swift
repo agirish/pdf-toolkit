@@ -62,9 +62,9 @@ import Testing
         #expect(abs(line.box.midY * 792 - 404) < 20, "the line is at \(line.box)")
     }
 
-    /// The invisible line's highlight in PDFKit spans the rect it was drawn over, end to end.
-    /// PDFKit sizes the highlight by the font's natural width and ignores the stretch, so this is
-    /// what the Helvetica choice buys: a rect a Helvetica line fills is highlighted whole.
+    /// Drawn in a named font, the invisible line's highlight in PDFKit spans the rect that font's
+    /// line fills, end to end. PDFKit sizes the highlight by the font's natural width and ignores
+    /// the stretch, so this is what naming the page's font buys.
     @Test func theHighlightSpansItsRect() throws {
         let text = "Lighthouse keeper rota"
         let font = CTFontCreateWithName("Helvetica" as CFString, 40, nil)
@@ -72,7 +72,7 @@ import Testing
             NSAttributedString(string: text, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font]))
         let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
         let rect = CGRect(x: 60, y: 300, width: width, height: CTFontGetAscent(font) + CTFontGetDescent(font))
-        let document = try #require(PDFDocument(data: try Self.pdf { PDFToolkit.drawInvisibleTextLine(text, in: rect, context: $0) }))
+        let document = try #require(PDFDocument(data: try Self.pdf { PDFToolkit.drawInvisibleTextLine(text, in: rect, fontName: "Helvetica", context: $0) }))
         let page = try #require(document.page(at: 0))
         #expect(page.string == text)
         let found = try #require(document.findString("Lighthouse keeper rota", withOptions: []).first)
@@ -80,6 +80,42 @@ import Testing
         #expect(abs(bounds.minX - rect.minX) < 2, "highlighted \(bounds) over \(rect)")
         #expect(abs(bounds.maxX - rect.maxX) < rect.width * 0.03, "highlighted \(bounds) over \(rect)")
         #expect(abs(bounds.minY - rect.minY) < 2 && abs(bounds.maxY - rect.maxY) < 2, "highlighted \(bounds) over \(rect)")
+    }
+
+    /// With no font named, the line is in the system font, as `ocrData` draws it (on macOS 26,
+    /// PDFKit reads a stretched Helvetica layer on a scan back letter-spaced).
+    @Test func theDefaultFontIsTheSystemFont() throws {
+        let drawn = try Self.pdf {
+            PDFToolkit.drawInvisibleTextLine("Lamps lit before dusk", in: CGRect(x: 60, y: 140, width: 280, height: 30), context: $0)
+        }
+        let page = try #require(CGPDFDocument(CGDataProvider(data: drawn as CFData)!)?.page(at: 1))
+        let fonts = try #require(Self.fontNames(on: page))
+        #expect(!fonts.isEmpty && fonts.allSatisfy { !$0.contains("Helvetica") }, "the line is in \(fonts)")
+        let named = try Self.pdf {
+            PDFToolkit.drawInvisibleTextLine("Lamps lit before dusk", in: CGRect(x: 60, y: 140, width: 280, height: 30),
+                                             fontName: "Helvetica", context: $0)
+        }
+        let namedPage = try #require(CGPDFDocument(CGDataProvider(data: named as CFData)!)?.page(at: 1))
+        #expect(try #require(Self.fontNames(on: namedPage)).contains { $0.contains("Helvetica") })
+    }
+
+    /// The `/BaseFont` of every font in the page's resources.
+    private static func fontNames(on page: CGPDFPage) -> [String]? {
+        guard let dictionary = page.dictionary else { return nil }
+        var resources: CGPDFDictionaryRef?, fonts: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(dictionary, "Resources", &resources), let resources,
+              CGPDFDictionaryGetDictionary(resources, "Font", &fonts), let fonts else { return [] }
+        final class Names { var all: [String] = [] }
+        let names = Names()
+        CGPDFDictionaryApplyBlock(fonts, { _, object, info in
+            var font: CGPDFDictionaryRef?, base: UnsafePointer<CChar>?
+            if CGPDFObjectGetValue(object, .dictionary, &font), let font,
+               CGPDFDictionaryGetName(font, "BaseFont", &base), let base {
+                Unmanaged<Names>.fromOpaque(info!).takeUnretainedValue().all.append(String(cString: base))
+            }
+            return true
+        }, Unmanaged.passUnretained(names).toOpaque())
+        return names.all
     }
 
     /// The line draws nothing: the page renders pixel for pixel as a blank one.

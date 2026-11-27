@@ -181,7 +181,7 @@ extension PDFToolkit {
     /// exactly like an image with no words. Throws the CPU read's error when both fail.
     ///
     /// Vision only, no PDFKit: a host that funnels PDFKit through one queue can run this off it,
-    /// with ``drawInvisibleTextLine(_:in:context:)``, and lay a text layer without holding that
+    /// with ``drawInvisibleTextLine(_:in:fontName:context:)``, and lay a text layer without holding that
     /// queue while Vision reads (see the README's "OCR on a single-queue host").
     public static func recognizeTextLines(
         in image: CGImage,
@@ -254,34 +254,50 @@ extension PDFToolkit {
     }
 
     /// Draws `text` in invisible mode (PDF text-rendering mode 3) over `rect`, in `context`'s
-    /// coordinates, sized to the rect in **both** dimensions: Helvetica at the size whose ascent
-    /// and descent fill the rect's height (so a highlight stays on its line), the glyph run then
-    /// stretched by the text matrix to the rect's width. Real vector text: searchable, selectable,
-    /// copyable. Characters Helvetica lacks fall back as Core Text picks. CoreGraphics and Core
-    /// Text only, no PDFKit.
+    /// coordinates, sized to the rect in **both** dimensions: the font is fit to the rect's height
+    /// (so selection highlights stay on this line instead of towering over it when Vision's box is
+    /// wide relative to the glyph run — letter-spaced headings), then the glyph run is stretched
+    /// horizontally via the text matrix to span the rect's width. Real vector text: searchable,
+    /// selectable, copyable. Characters the font lacks fall back as Core Text picks. CoreGraphics
+    /// and Core Text only, no PDFKit.
     ///
-    /// Helvetica because PDFKit sizes a highlight by the font's natural width and ignores the
-    /// stretch. Helvetica's widths are close to the Arial and Helvetica most slides and documents
-    /// print in: on six pictured Arial lines its highlights missed the ink by 35 pt on average,
-    /// the system font's by 77 pt, every one of them short.
-    public static func drawInvisibleTextLine(_ text: String, in rect: CGRect, context ctx: CGContext) {
+    /// `fontName` nil is the system font, which ``ocrData(inputURL:options:progress:isCancelled:)``
+    /// draws in. A host may name another. PDFKit sizes a highlight by the font's natural width and
+    /// ignores the stretch, so a font whose widths match the page's print highlights closer to the
+    /// words: on six pictured Arial lines, Helvetica's highlights missed the ink by 35 pt on
+    /// average and the system font's by 77 pt. But on macOS 26, PDFKit read a scanned receipt's
+    /// Helvetica layer back letter-spaced ("N O RTH BR ID G E"), where the system font's reads
+    /// whole. That is why the default stays the system font.
+    public static func drawInvisibleTextLine(_ text: String, in rect: CGRect, fontName: String? = nil,
+                                             context ctx: CGContext) {
         guard rect.width > 0.5, rect.height > 0.5 else { return }
 
-        let probe = CTFontCreateWithName("Helvetica" as CFString, rect.height, nil)
-        let height = CTFontGetAscent(probe) + CTFontGetDescent(probe)
-        guard height > 0 else { return }
-        let font = CTFontCreateCopyWithAttributes(probe, rect.height * rect.height / height, nil, nil)
-        let line = CTLineCreateWithAttributedString(
-            NSAttributedString(string: text, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font])
+        func font(_ size: CGFloat) -> CTFont {
+            fontName.map { CTFontCreateWithName($0 as CFString, size, nil) } ?? (NSFont.systemFont(ofSize: size) as CTFont)
+        }
+        let probeSize: CGFloat = 12
+        let probeLine = CTLineCreateWithAttributedString(
+            NSAttributedString(string: text, attributes: [.font: font(probeSize)])
         )
-        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        guard width > 0 else { return }
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let probeWidth = CGFloat(CTLineGetTypographicBounds(probeLine, &ascent, &descent, &leading))
+        guard probeWidth > 0, ascent + descent > 0 else { return }
+
+        let heightScale = rect.height / (ascent + descent)
+        let fontSize = probeSize * heightScale
+        let naturalWidth = probeWidth * heightScale
+        let stretch = naturalWidth > 0 ? rect.width / naturalWidth : 1
+        let line = CTLineCreateWithAttributedString(
+            NSAttributedString(string: text, attributes: [.font: font(fontSize)])
+        )
 
         ctx.saveGState()
         ctx.setTextDrawingMode(.invisible)
         // Scale first: textPosition writes only the matrix's translation, so the stretch survives.
-        ctx.textMatrix = CGAffineTransform(scaleX: rect.width / width, y: 1)
-        ctx.textPosition = CGPoint(x: rect.minX, y: rect.minY + CTFontGetDescent(font))
+        ctx.textMatrix = CGAffineTransform(scaleX: stretch, y: 1)
+        ctx.textPosition = CGPoint(x: rect.minX, y: rect.minY + descent * heightScale)
         CTLineDraw(line, ctx)
         ctx.restoreGState()
     }

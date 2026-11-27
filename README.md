@@ -205,9 +205,12 @@ touches PDFKit:
   Vision fails, it reads again on the CPU alone: the Neural Engine can refuse every request for hours
   while macOS recompiles its models. `onRetry` hears the first failure. `on: .cpu` reads once, and
   the `read:` form wraps the retry around a read of the caller's.
-- `drawInvisibleTextLine(_:in:context:)` draws one line in invisible text over a rect, in Helvetica
-  fitted to the rect's height and stretched to its width. PDFKit highlights a line at its font's
-  natural width and ignores the stretch, so the font is the one closest to what most pages print in.
+- `drawInvisibleTextLine(_:in:fontName:context:)` draws one line in invisible text over a rect,
+  fitted to the rect's height and stretched to its width, in the system font as `ocrData` draws it,
+  or in a font the host names. PDFKit highlights a line at its font's natural width and ignores the
+  stretch, so a font matching the page's print highlights closer to its words. Helvetica does on
+  Arial slides, but macOS 26's PDFKit reads a stretched Helvetica layer on a scanned receipt back
+  letter-spaced, which is why it is not the default.
 
 `OCRRunSummary.recognizedLines` counts the lines laid; zero after recognizing pages means Vision found
 no words.
