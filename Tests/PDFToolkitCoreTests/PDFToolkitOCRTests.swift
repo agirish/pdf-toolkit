@@ -35,6 +35,7 @@ import Testing
 
         #expect(summary.recognizedPages == 1)
         #expect(summary.skippedPages == 0)
+        #expect(summary.recognizedLines >= 1)
         let text = try PDFFixtures.pageTexts(at: out).joined(separator: " ").uppercased()
         #expect(text.contains("MARKERPAGE1"), "recognized text must extract from the output, got: \(text)")
     }
@@ -99,6 +100,19 @@ import Testing
         #expect(bounds.width > 80, "selection should span the word: \(bounds)")
     }
 
+    /// A page with no words is recognized and gets no lines: the summary says nothing was found,
+    /// which a caller needs before it calls the output searchable.
+    @Test func aBlankScanIsRecognizedWithNoLines() async throws {
+        let dir = FixtureDir()
+        let scanned = try writeScannedFixture(marker: "", in: dir)
+        let (data, summary) = try await VisionLane.run {
+            try PDFToolkit.ocrData(inputURL: scanned, options: OCROptions())
+        }
+        #expect(summary.recognizedPages == 1)
+        #expect(summary.recognizedLines == 0)
+        #expect((PDFDocument(data: data)?.string ?? "").isEmpty)
+    }
+
     @Test func pagesWithLiveTextAreSkippedUntouched() throws {
         let dir = FixtureDir()
         let vector = dir.url("vector.pdf")
@@ -113,6 +127,7 @@ import Testing
 
         #expect(summary.recognizedPages == 0)
         #expect(summary.skippedPages == 2)
+        #expect(summary.recognizedLines == 0)
         // The vector text still extracts after the rebuild.
         #expect(try PDFFixtures.pageTexts(at: out) == ["MARKERPAGE1", "MARKERPAGE2"])
     }

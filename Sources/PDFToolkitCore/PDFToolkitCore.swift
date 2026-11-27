@@ -14,7 +14,9 @@
 //   and `PDFToolkit.imagePreview(at:)` read image files with ImageIO, and are safe to call from
 //   any executor.
 // - OCR (`PDFToolkit.ocrData`) runs Vision text recognition INSIDE its PDFKit section, so on a
-//   single-queue host it holds that queue for the whole recognition pass. See the README.
+//   single-queue host it holds that queue for the whole recognition pass. Its two pieces,
+//   `recognizeTextLines` and `drawInvisibleTextLine`, touch no PDFKit and can run anywhere, for a
+//   host that lays its own text layer off that queue. See the README.
 //
 // THE PRIMARY API
 //

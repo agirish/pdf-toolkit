@@ -191,12 +191,26 @@ font registry, which on macOS 27.0.1 deadlocks when every Swift-concurrency pool
 once (the test suite hit it in 3 runs of 25 before its form tests moved to one lane; see
 `FormLane` in the tests). The threading contract above already rules this out.
 
-## Known limitation: OCR on a single-queue host
+## OCR on a single-queue host
 
 `ocrData` runs Vision text recognition **inside** its PDFKit section: it renders a page, recognizes it,
 and writes the text layer in one synchronous call per document. On a host that funnels all PDFKit work
-through one queue, a long OCR run holds that queue for the whole recognition pass. Splitting the
-Vision work out of the PDFKit section would fix that, and is not done here.
+through one queue, a long OCR run holds that queue for the whole recognition pass.
+
+Such a host can lay its own text layer from the two pieces `ocrData` is built from, neither of which
+touches PDFKit:
+
+- `recognizeTextLines(in:accurate:languages:onRetry:)` reads a `CGImage` with Vision and returns its
+  lines, `RecognizedTextLine` (text, and a box as a fraction of the image, origin bottom-left). When
+  Vision fails, it reads again on the CPU alone: the Neural Engine can refuse every request for hours
+  while macOS recompiles its models. `onRetry` hears the first failure. `on: .cpu` reads once, and
+  the `read:` form wraps the retry around a read of the caller's.
+- `drawInvisibleTextLine(_:in:context:)` draws one line in invisible text over a rect, in Helvetica
+  fitted to the rect's height and stretched to its width. PDFKit highlights a line at its font's
+  natural width and ignores the stretch, so the font is the one closest to what most pages print in.
+
+`OCRRunSummary.recognizedLines` counts the lines laid; zero after recognizing pages means Vision found
+no words.
 
 ## Files and sandboxing
 

@@ -30,6 +30,27 @@ public struct OCROptions: Sendable {
 public struct OCRRunSummary: Sendable {
     public var recognizedPages = 0
     public var skippedPages = 0
+    /// Lines laid over the recognized pages, all told. Zero after recognizing pages means Vision
+    /// found no words: the output is no more searchable than the input.
+    public var recognizedLines = 0
+}
+
+/// One line Vision read: its text, and its box as a fraction of the image (0…1, origin
+/// bottom-left), which is the page's own coordinates turned to fractions when the image is a page.
+public struct RecognizedTextLine: Sendable, Equatable {
+    public var text: String
+    public var box: CGRect
+
+    public init(text: String, box: CGRect) {
+        self.text = text
+        self.box = box
+    }
+}
+
+/// Which processor Vision may read on: its own choice (the Neural Engine when it has one), or the
+/// CPU alone.
+public enum OCRProcessor: Sendable, Equatable {
+    case any, cpu
 }
 
 extension PDFToolkit {
@@ -37,9 +58,6 @@ extension PDFToolkit {
     /// half that for Fast — the mode users pick for speed shouldn't pay full rasterization cost.
     private static let accurateOCRPixelDimension: CGFloat = 3300
     private static let fastOCRPixelDimension: CGFloat = 1650
-
-    /// One recognized line: the text and its normalized (0…1, lower-left origin) image rectangle.
-    private typealias RecognizedLine = (string: String, normalizedRect: CGRect)
 
     /// Lays an invisible, selectable text layer behind every scanned page and writes a new PDF.
     static func ocr(
@@ -104,21 +122,27 @@ extension PDFToolkit {
                     needsRecognition = true
                 }
 
-                var lines: [RecognizedLine] = []
+                var lines: [RecognizedTextLine] = []
                 if needsRecognition {
                     let renderSize = options.accurate ? accurateOCRPixelDimension : fastOCRPixelDimension
                     guard let bitmap = renderPageBitmap(dp.page, maxPixelDimension: renderSize) else {
                         throw PDFOperationError.ocrFailed
                     }
-                    lines = try recognizeText(in: bitmap, accurate: options.accurate, languages: options.recognitionLanguages)
+                    do {
+                        lines = try recognizeTextLines(in: bitmap, accurate: options.accurate,
+                                                       languages: options.recognitionLanguages)
+                    } catch {
+                        throw PDFOperationError.ocrFailed
+                    }
                     summary.recognizedPages += 1
+                    summary.recognizedLines += lines.count
                 } else {
                     summary.skippedPages += 1
                 }
 
                 emitDisplayedPage(dp, into: ctx) { ctx, dp in
                     for line in lines {
-                        drawInvisibleLine(line.string, at: pageRect(for: line.normalizedRect, in: dp.box), in: ctx)
+                        drawInvisibleTextLine(line.text, in: pageRect(for: line.box, in: dp.box), context: ctx)
                     }
                 }
             }
@@ -146,10 +170,52 @@ extension PDFToolkit {
 
     // MARK: Recognition
 
-    /// Runs Vision over one page bitmap and returns per-line text with normalized rectangles.
-    /// An empty `languages` list leaves Vision to auto-detect per page; a non-empty one pins the
-    /// recognition languages (auto-detect off) so a document Vision would misread is read as chosen.
-    private static func recognizeText(in image: CGImage, accurate: Bool, languages: [String]) throws -> [RecognizedLine] {
+    /// The lines Vision reads in `image`, in Vision's order, read on Vision's choice of processor
+    /// and, **when that fails, again on the CPU**. The Neural Engine can refuse every text request
+    /// for hours while macOS recompiles its models (`e5rt_…_create_precompiled_compute_operation_with_options
+    /// call failed (Code: 13)`), while the CPU still reads a page in well under a second.
+    ///
+    /// An empty `languages` leaves Vision to detect the language per image; a non-empty one pins
+    /// it (detection off), so a document Vision would misread is read as chosen. `onRetry` hears
+    /// the first failure before the CPU read, so a caller can say so: a Vision that fails reads
+    /// exactly like an image with no words. Throws the CPU read's error when both fail.
+    ///
+    /// Vision only, no PDFKit: a host that funnels PDFKit through one queue can run this off it,
+    /// with ``drawInvisibleTextLine(_:in:context:)``, and lay a text layer without holding that
+    /// queue while Vision reads (see the README's "OCR on a single-queue host").
+    public static func recognizeTextLines(
+        in image: CGImage,
+        accurate: Bool = true,
+        languages: [String] = [],
+        onRetry: ((_ error: Error) -> Void)? = nil
+    ) throws -> [RecognizedTextLine] {
+        try recognizeTextLines(in: image, onRetry: onRetry) { image, processor in
+            try recognizeTextLines(in: image, accurate: accurate, languages: languages, on: processor)
+        }
+    }
+
+    /// ``recognizeTextLines(in:accurate:languages:onRetry:)``'s retry around any `read`, which a
+    /// test can make the refusal.
+    public static func recognizeTextLines(
+        in image: CGImage,
+        onRetry: ((_ error: Error) -> Void)? = nil,
+        read: (CGImage, OCRProcessor) throws -> [RecognizedTextLine]
+    ) throws -> [RecognizedTextLine] {
+        do {
+            return try read(image, .any)
+        } catch {
+            onRetry?(error)
+        }
+        return try read(image, .cpu)
+    }
+
+    /// One read of `image` on `processor`, no retry. Accurate reads with language correction.
+    public static func recognizeTextLines(
+        in image: CGImage,
+        accurate: Bool = true,
+        languages: [String] = [],
+        on processor: OCRProcessor
+    ) throws -> [RecognizedTextLine] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = accurate ? .accurate : .fast
         request.usesLanguageCorrection = accurate
@@ -160,17 +226,18 @@ extension PDFToolkit {
             request.automaticallyDetectsLanguage = false
             request.recognitionLanguages = languages
         }
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            throw PDFOperationError.ocrFailed
+        if processor == .cpu {
+            for (stage, devices) in try request.supportedComputeStageDevices {
+                guard let cpu = devices.first(where: { if case .cpu = $0 { true } else { false } }) else { continue }
+                request.setComputeDevice(cpu, for: stage)
+            }
         }
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
         return (request.results ?? []).compactMap { observation in
             guard let candidate = observation.topCandidates(1).first,
-                  !candidate.string.trimmingCharacters(in: .whitespaces).isEmpty
+                  !candidate.string.allSatisfy(\.isWhitespace)
             else { return nil }
-            return (candidate.string, observation.boundingBox)
+            return RecognizedTextLine(text: candidate.string, box: observation.boundingBox)
         }
     }
 
@@ -186,38 +253,35 @@ extension PDFToolkit {
         )
     }
 
-    /// Draws one line of text in invisible mode (PDF text-rendering mode 3), sized to the detected
-    /// rectangle in BOTH dimensions: the font is fit to the rect's height (so selection highlights
-    /// stay on this line instead of towering over it when Vision's box is wide relative to the
-    /// glyph run — letter-spaced headings), then the glyph run is stretched horizontally via the
-    /// text matrix to span the rect's width. The text is real vector text: searchable, selectable,
-    /// copyable.
-    private static func drawInvisibleLine(_ string: String, at rect: CGRect, in ctx: CGContext) {
+    /// Draws `text` in invisible mode (PDF text-rendering mode 3) over `rect`, in `context`'s
+    /// coordinates, sized to the rect in **both** dimensions: Helvetica at the size whose ascent
+    /// and descent fill the rect's height (so a highlight stays on its line), the glyph run then
+    /// stretched by the text matrix to the rect's width. Real vector text: searchable, selectable,
+    /// copyable. Characters Helvetica lacks fall back as Core Text picks. CoreGraphics and Core
+    /// Text only, no PDFKit.
+    ///
+    /// Helvetica because PDFKit sizes a highlight by the font's natural width and ignores the
+    /// stretch. Helvetica's widths are close to the Arial and Helvetica most slides and documents
+    /// print in: on six pictured Arial lines its highlights missed the ink by 35 pt on average,
+    /// the system font's by 77 pt, every one of them short.
+    public static func drawInvisibleTextLine(_ text: String, in rect: CGRect, context ctx: CGContext) {
         guard rect.width > 0.5, rect.height > 0.5 else { return }
 
-        let probeSize: CGFloat = 12
-        let probeLine = CTLineCreateWithAttributedString(
-            NSAttributedString(string: string, attributes: [.font: NSFont.systemFont(ofSize: probeSize)])
-        )
-        var ascent: CGFloat = 0
-        var descent: CGFloat = 0
-        var leading: CGFloat = 0
-        let probeWidth = CGFloat(CTLineGetTypographicBounds(probeLine, &ascent, &descent, &leading))
-        guard probeWidth > 0, ascent + descent > 0 else { return }
-
-        let heightScale = rect.height / (ascent + descent)
-        let fontSize = probeSize * heightScale
-        let naturalWidth = probeWidth * heightScale
-        let stretch = naturalWidth > 0 ? rect.width / naturalWidth : 1
+        let probe = CTFontCreateWithName("Helvetica" as CFString, rect.height, nil)
+        let height = CTFontGetAscent(probe) + CTFontGetDescent(probe)
+        guard height > 0 else { return }
+        let font = CTFontCreateCopyWithAttributes(probe, rect.height * rect.height / height, nil, nil)
         let line = CTLineCreateWithAttributedString(
-            NSAttributedString(string: string, attributes: [.font: NSFont.systemFont(ofSize: fontSize)])
+            NSAttributedString(string: text, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font])
         )
+        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        guard width > 0 else { return }
 
         ctx.saveGState()
         ctx.setTextDrawingMode(.invisible)
         // Scale first: textPosition writes only the matrix's translation, so the stretch survives.
-        ctx.textMatrix = CGAffineTransform(scaleX: stretch, y: 1)
-        ctx.textPosition = CGPoint(x: rect.minX, y: rect.minY + descent * heightScale)
+        ctx.textMatrix = CGAffineTransform(scaleX: rect.width / width, y: 1)
+        ctx.textPosition = CGPoint(x: rect.minX, y: rect.minY + CTFontGetDescent(font))
         CTLineDraw(line, ctx)
         ctx.restoreGState()
     }
